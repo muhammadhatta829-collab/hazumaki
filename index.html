@@ -193,7 +193,7 @@ body{font-family:'DM Sans',sans-serif;background:var(--bg);color:var(--ink);line
 
 <!-- TOP BAR -->
 <div class="top">
-  <div class="logo"><span>📝</span>AI Paper Reviewer</div>
+  <div class="logo"><span>📝</span>AI Paper Reviewer<span style="font-size:10px;font-weight:600;color:var(--gold);border:1px solid rgba(200,151,62,.5);border-radius:5px;padding:1px 6px;margin-left:8px;letter-spacing:.3px">Multi-AI · Claude · Gemini · Qwen</span></div>
   <div style="display:flex;align-items:center;gap:14px">
     <div class="modes">
       <button class="mbtn on" id="mReview" onclick="setMode('review')">Review</button>
@@ -818,7 +818,9 @@ function buildSysPrompt(lang) {
     "Note: the \"severity\" and \"category\" fields are internal metadata used only for color coding; they must NEVER appear inside the comment text itself.",
     "",
     rubric,
-    "IMPORTANT — comment budget (to conserve tokens): comment ONLY on MAJOR or CRITICAL issues. Skip minor wording, style, and suggestion-level notes entirely. Provide at most 2-3 comments per section (fewer if there are fewer genuine major/critical issues). Across the whole manuscript this should total roughly 15-20 comments. Keep each comment tight, 25-60 words. List the summary fields first and comments last."
+    (en
+      ? "COMMENT COUNT, IMPORTANT: produce a VARYING number of comments for THIS section, between 2 and 8, chosen by how much this particular section genuinely needs. Deliberately vary the count from one section to the next across the whole manuscript, from the abstract through to the references (it might be 2, 3, 4, 5, 6, 7, or 8 depending on the section); do NOT return the same number for every section, and do NOT pad with filler to hit a number, so the set of notes reads like organic professional feedback rather than a fixed template. Lead with the critical and major issues, then add the most useful minor and suggestion-level notes only where they genuinely earn their place, up to this section's count. Keep each comment tight, roughly 30 to 80 words. List the summary fields first and the comments last."
+      : "JUMLAH KOMENTAR, PENTING: hasilkan jumlah komentar yang BERVARIASI untuk bagian INI, antara 2 sampai 8, sesuai seberapa besar kebutuhan nyata bagian tersebut. Variasikan jumlahnya secara sengaja dari satu bagian ke bagian lain sepanjang naskah, dari abstrak hingga daftar pustaka (bisa 2, 3, 4, 5, 6, 7, atau 8 bergantung pada bagiannya); JANGAN menyamakan jumlah pada semua bagian, dan JANGAN menambah pengisi demi mengejar angka, agar kumpulan catatan terasa seperti masukan profesional yang organik, bukan template tetap. Dahulukan isu kritis dan mayor, lalu tambahkan catatan minor dan saran yang benar-benar berguna hanya bila layak, hingga sebanyak kuota bagian ini. Jaga tiap komentar tetap ringkas, sekitar 30 sampai 80 kata. Cantumkan ringkasan lebih dulu, komentar paling akhir.")
   ].join("\n");
 }
 
@@ -1074,6 +1076,156 @@ function safeParse(raw) {
 //   attempt 0-1: full deep review
 //   attempt 2:   add a hard "valid JSON only" reminder
 //   attempt 3:   also cap to the 5 most important comments (cuts truncation risk)
+//
+// ============================================================
+// MULTI-PROVIDER LLM CLIENT (Claude / Gemini / Qwen)
+// ============================================================
+// This single-file app is meant to run as an embedded HTML "canvas/artifact"
+// inside DIFFERENT AI hosts, each of which exposes a different model endpoint:
+//   - Claude (Anthropic artifacts): POST https://api.anthropic.com/v1/messages
+//   - Gemini (Google AI Studio / Canvas): POST .../v1beta/models/<m>:generateContent?key=
+//   - Qwen (Alibaba, OpenAI-compatible / DashScope): POST .../chat/completions
+// llmFetch() hides those differences behind ONE call that returns a synthetic,
+// Anthropic-shaped Response ({content:[{text}], stop_reason}). The existing
+// callAPI / callParaphrase logic (rate-limit backoff, JSON repair, retries)
+// keeps working UNCHANGED — only the transport is swapped.
+//
+// PROVIDER DISCOVERY: by default it tries Claude, then Gemini, then Qwen, and
+// LOCKS onto the first one that actually answers (so it only probes once per
+// session). A host can force a provider and/or supply API keys at any time via:
+//   window.LLM_CONFIG = { provider:"gemini", geminiKey:"...", geminiModel:"gemini-2.0-flash" };
+//   window.LLM_CONFIG = { provider:"qwen", openaiKey:"...", openaiModel:"qwen-plus",
+//                         openaiBaseUrl:"https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions" };
+//   window.LLM_CONFIG = { order:["gemini","qwen","anthropic"] };
+// In Gemini Canvas the key is injected by the host, so an empty key works there.
+function llmCfg() { return (typeof window !== "undefined" && window.LLM_CONFIG) ? window.LLM_CONFIG : {}; }
+var LLM_ACTIVE = null;   // id of the provider that answered first; locked thereafter
+
+var LLM_PROVIDERS = {
+  anthropic: {
+    id: "anthropic", label: "Claude (Anthropic)",
+    url: function() { return "https://api.anthropic.com/v1/messages"; },
+    headers: function() {
+      var h = {"Content-Type": "application/json"};
+      var k = llmCfg().anthropicKey || (typeof window !== "undefined" && window.ANTHROPIC_API_KEY);
+      if (k) { h["x-api-key"] = k; h["anthropic-version"] = "2023-06-01"; h["anthropic-dangerous-direct-browser-access"] = "true"; }
+      return h;
+    },
+    body: function(sys, msg, maxTokens) {
+      return {model: llmCfg().anthropicModel || "claude-sonnet-4-20250514", max_tokens: maxTokens, system: sys, messages: [{role: "user", content: msg}]};
+    },
+    text: function(d) { return ((d && d.content) || []).map(function(b) { return b.text || ""; }).join(""); },
+    truncated: function(d) { return !!(d && d.stop_reason === "max_tokens"); },
+    errorMsg: function(d) { return d && d.error && (d.error.message || d.error.type); }
+  },
+  gemini: {
+    id: "gemini", label: "Gemini (Google)",
+    url: function() {
+      var key = llmCfg().geminiKey || (typeof window !== "undefined" && window.GEMINI_API_KEY) || "";
+      var model = llmCfg().geminiModel || "gemini-2.0-flash";
+      return "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent?key=" + encodeURIComponent(key);
+    },
+    headers: function() { return {"Content-Type": "application/json"}; },
+    body: function(sys, msg, maxTokens) {
+      return {
+        systemInstruction: {parts: [{text: sys}]},
+        contents: [{role: "user", parts: [{text: msg}]}],
+        generationConfig: {maxOutputTokens: maxTokens, temperature: 1}
+      };
+    },
+    text: function(d) {
+      try {
+        var c = d.candidates && d.candidates[0];
+        var parts = (c && c.content && c.content.parts) || [];
+        return parts.map(function(p) { return p.text || ""; }).join("");
+      } catch (e) { return ""; }
+    },
+    truncated: function(d) { var c = d && d.candidates && d.candidates[0]; return !!(c && c.finishReason === "MAX_TOKENS"); },
+    errorMsg: function(d) { return d && d.error && (d.error.message || d.error.status); }
+  },
+  qwen: {
+    id: "qwen", label: "Qwen (OpenAI-compatible)",
+    url: function() { return llmCfg().openaiBaseUrl || "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions"; },
+    headers: function() {
+      var h = {"Content-Type": "application/json"};
+      var k = llmCfg().openaiKey || (typeof window !== "undefined" && (window.OPENAI_API_KEY || window.QWEN_API_KEY));
+      if (k) h["Authorization"] = "Bearer " + k;
+      return h;
+    },
+    body: function(sys, msg, maxTokens) {
+      return {model: llmCfg().openaiModel || "qwen-plus", max_tokens: maxTokens, messages: [{role: "system", content: sys}, {role: "user", content: msg}]};
+    },
+    text: function(d) {
+      try { return (d.choices || []).map(function(c) { return (c.message && c.message.content) || ""; }).join(""); } catch (e) { return ""; }
+    },
+    truncated: function(d) { try { return d.choices[0].finish_reason === "length"; } catch (e) { return false; } },
+    errorMsg: function(d) { return d && d.error && (d.error.message || d.error.code); }
+  }
+};
+
+function llmProviderOrder() {
+  var p = llmCfg().provider || llmCfg().order, ids;
+  if (typeof p === "string") ids = [p];
+  else if (Object.prototype.toString.call(p) === "[object Array]" && p.length) ids = p.slice();
+  else ids = ["anthropic", "gemini", "qwen"];                 // default discovery order
+  if (LLM_ACTIVE && ids.indexOf(LLM_ACTIVE) > 0) {            // try the locked one first
+    ids.splice(ids.indexOf(LLM_ACTIVE), 1); ids.unshift(LLM_ACTIVE);
+  }
+  return ids.map(function(id) { return LLM_PROVIDERS[id]; }).filter(Boolean);
+}
+
+// Build a minimal Response-like object so existing callers keep working.
+function llmMakeRes(status, bodyObj, retryAfter) {
+  return {
+    ok: status >= 200 && status < 300,
+    status: status,
+    headers: {get: function(k) { return (k && k.toLowerCase() === "retry-after" && retryAfter != null) ? String(retryAfter) : null; }},
+    json: function() { return Promise.resolve(bodyObj || {}); },
+    text: function() { return Promise.resolve(JSON.stringify(bodyObj || {})); }
+  };
+}
+
+// req = {system, message, max_tokens}. Resolves a synthetic Anthropic-shaped
+// Response. Rate-limit / 5xx are surfaced verbatim so the caller's backoff
+// handles them; during discovery, an unavailable provider (CORS/4xx/empty/
+// network) is skipped and the next is tried automatically.
+function llmFetch(req) {
+  var providers = llmProviderOrder();
+  var i = 0;
+  function tryProv() {
+    var prov = LLM_ACTIVE ? LLM_PROVIDERS[LLM_ACTIVE] : providers[i];
+    if (!prov) return Promise.resolve(llmMakeRes(599, {error: {type: "no_provider", message: "Tidak ada penyedia AI yang dapat dihubungi."}}));
+    function nextIfDiscovering() { return (!LLM_ACTIVE && i < providers.length - 1) ? (i++, tryProv()) : null; }
+    return fetch(prov.url(), {method: "POST", headers: prov.headers(), body: JSON.stringify(prov.body(req.system, req.message, req.max_tokens))})
+      .then(function(res) {
+        if (res.status === 429 || res.status === 529 || (res.status >= 500 && res.status < 600)) {
+          var ra = res.headers && res.headers.get && res.headers.get("retry-after");
+          return llmMakeRes(res.status, {}, ra);                 // let caller back off & retry
+        }
+        if (!res.ok) { return nextIfDiscovering() || llmMakeRes(res.status, {}); }
+        return res.json().then(function(data) {
+          var em = prov.errorMsg(data);
+          if (em) {
+            if (/rate|overload|quota|429|too many|resource.?exhausted/i.test(em)) return llmMakeRes(429, {});
+            return nextIfDiscovering() || llmMakeRes(200, {error: {type: "api_error", message: em}});
+          }
+          var text = prov.text(data) || "";
+          if (!text) { var nx = nextIfDiscovering(); if (nx) return nx; }
+          if (!LLM_ACTIVE) { LLM_ACTIVE = prov.id; try { log("Penyedia AI aktif: " + prov.label, "ok"); } catch (e) {} }
+          return llmMakeRes(200, {content: [{text: text}], stop_reason: prov.truncated(data) ? "max_tokens" : "stop"});
+        }, function() {
+          return nextIfDiscovering() || llmMakeRes(200, {error: {type: "parse", message: "Respons penyedia bukan JSON valid"}});
+        });
+      })
+      .catch(function() {
+        var nx = nextIfDiscovering();
+        if (nx) return nx;
+        return LLM_ACTIVE ? llmMakeRes(503, {}) : llmMakeRes(599, {error: {type: "network", message: "Penyedia AI tak dapat dihubungi"}});
+      });
+  }
+  return tryProv();
+}
+
 function callAPI(sys, msg) {
   return new Promise(function(resolve) {
     var attempt = 0, MAX = 4;          // content-error budget
@@ -1085,7 +1237,7 @@ function callAPI(sys, msg) {
         m += "\n\nPENTING: keluaran sebelumnya tidak valid. Balas HANYA satu objek JSON yang valid dan ditutup dengan benar. Di dalam nilai string jangan gunakan baris baru mentah atau tanda kutip ganda yang tidak di-escape (pakai kutip tunggal).";
       }
       if (attempt >= 3) {
-        m += "\n\nBatasi maksimum 3 komentar paling penting agar JSON pasti lengkap.";
+        m += "\n\nBatasi maksimum 8 komentar paling penting agar JSON pasti lengkap.";
       }
       return m;
     }
@@ -1118,16 +1270,7 @@ function callAPI(sys, msg) {
     }
 
     function tryCall() {
-      fetch("https://api.anthropic.com/v1/messages", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({
-          model: "claude-sonnet-4-20250514",
-          max_tokens: 2500,
-          system: sys,
-          messages: [{role: "user", content: buildMsg()}]
-        })
-      })
+      llmFetch({system: sys, message: buildMsg(), max_tokens: 4096})
       .then(function(res) {
         // --- RATE LIMIT (429) or transient server error (5xx): retry, don't fail ---
         if (res.status === 429 || res.status === 529 || (res.status >= 500 && res.status < 600)) {
@@ -1528,7 +1671,7 @@ function doReview(isDemo) {
       "\n\nStandar jurnal target: " + stdLabel + ". Kalibrasi ketelitian sesuai standar ini (Scopus Q1 paling ketat)." +
       "\n\nParagraf yang dinilai (gunakan paragraph_index ini pada komentar):\n" + parasJson +
       langReminder +
-      "\n\nField \"section\" harus bernilai \"" + s.k + "\". Komentari HANYA isu mayor/kritis (maksimum 2-3 komentar untuk bagian ini); abaikan isu minor/saran kecil. Balas HANYA satu objek JSON sesuai skema, tanpa teks lain.";
+      "\n\nField \"section\" harus bernilai \"" + s.k + "\". Hasilkan jumlah komentar yang BERVARIASI antara 2 sampai 8 untuk bagian ini sesuai kebutuhan nyatanya, dan variasikan jumlahnya antar-bagian (jangan selalu sama dari abstrak sampai daftar pustaka). Dahulukan isu kritis dan mayor, lalu tambahkan catatan minor/saran yang benar-benar berguna. Balas HANYA satu objek JSON sesuai skema, tanpa teks lain.";
 
     callAPI(buildSysPrompt(reviewLang), userMsg).then(function(rv) {
       if (rv) {
@@ -2481,16 +2624,7 @@ function callParaphrase(sys, msg) {
     }
 
     function tryCall() {
-      fetch("https://api.anthropic.com/v1/messages", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({
-          model: "claude-sonnet-4-20250514",
-          max_tokens: 2000,
-          system: sys,
-          messages: [{role: "user", content: msg}]
-        })
-      })
+      llmFetch({system: sys, message: msg, max_tokens: 2000})
       .then(function(res) {
         if (res.status === 429 || res.status === 529 || (res.status >= 500 && res.status < 600)) {
           rateHits++;
